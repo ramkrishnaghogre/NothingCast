@@ -30,32 +30,12 @@ jobs:
       - name: Build Release
         run: cmake --build windows/build --config Release
 
-      - name: Upload Unsigned Windows Receiver
+      - name: Upload Windows Receiver
         uses: actions/upload-artifact@v4
         with:
-          name: NothingCastReceiver-windows-unsigned
+          name: NothingCastReceiver-windows
           path: windows/build/Release/NothingCastReceiver.exe
           if-no-files-found: error
-
-  # Uncomment once your SignPath Foundation project is approved and
-  # SIGNPATH_API_TOKEN is stored in GitHub Actions Secrets.
-  #
-  # sign-windows:
-  #   name: Sign Windows Receiver (SignPath Foundation)
-  #   needs: build-windows
-  #   if: startsWith(github.ref, 'refs/tags/v')
-  #   runs-on: ubuntu-latest
-  #   steps:
-  #     - name: Submit Signing Request
-  #       uses: signpath/github-action-submit-signing-request@v1
-  #       with:
-  #         api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-  #         organization-id: '<YOUR_SIGNPATH_ORG_ID>'
-  #         project-slug: 'nothingcast'
-  #         signing-policy-slug: 'release-signing'
-  #         github-artifact-id: '<ARTIFACT_ID>'
-  #         wait-for-completion: true
-  #         output-artifact-directory: './signed'
 
   build-android:
     name: Build Android Sender (APK)
@@ -80,13 +60,13 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Build Debug APK
+      - name: Build Release APK
         working-directory: android
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleRelease --no-daemon
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: NothingCast-android-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
