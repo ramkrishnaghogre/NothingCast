@@ -225,7 +225,7 @@ void NetworkServer::clearPairings() {
 
 void NetworkServer::cycleBufferMs() {
     int cur = targetBufferMs_.load();
-    int next = (cur < 300) ? 400 : (cur < 600) ? 750 : 200;
+    int next = (cur < 600) ? 750 : (cur < 1200) ? 1500 : (cur < 1800) ? 2000 : 400;
     targetBufferMs_.store(next);
     audio_.setTargetBufferMs(next);
     resetClockAnchor();
@@ -283,6 +283,8 @@ ReceiverStats NetworkServer::getStats() const {
         st.audioActive = audioActive_;
         st.audioCodec = audioCodec_;
         st.pairedCount = pairedCount_;
+        uint64_t now = nowMs();
+        st.lockRemainingSec = (lockUntilMs_ > now) ? static_cast<int>((lockUntilMs_ - now + 999) / 1000) : 0;
     }
     return st;
 }
@@ -464,7 +466,58 @@ void NetworkServer::handleClient(SOCKET sock) {
     std::array<uint8_t, 32> sharedSecret{};
     if (!Crypto::computeEcdhSecret(ephPrivS, ephC.data(), sharedSecret)) { cleanup(); return; }
 
+    auto recordPinFailureAndCheckLock = [&]() -> uint16_t {
+        bool rotated = false;
+        int lockSec = 0;
+        {
+            std::lock_guard<std::mutex> lk(stateMutex_);
+            failedPinAttempts_++;
+            if (failedPinAttempts_ % 3 == 0) {
+                lockTier_++;
+                int mult = 1;
+                for (int i = 1; i < lockTier_ && mult < 90; ++i) mult *= 3;
+                lockSec = std::min(900, 10 * mult);
+                lockUntilMs_ = nowMs() + static_cast<uint64_t>(lockSec) * 1000ULL;
+                pin_ = Crypto::randomPin6();
+                rotated = true;
+            }
+        }
+        if (rotated) {
+            updatePairingUri();
+            netLog("PIN failure #" + std::to_string(failedPinAttempts_) +
+                   " — rotated PIN & QR, locked for " + std::to_string(lockSec) + "s");
+            if (onNewFrame_) onNewFrame_();
+            return static_cast<uint16_t>(lockSec);
+        }
+        return 0;
+    };
+
+    auto sendLockFail = [&](uint16_t retrySec) {
+        uint8_t failPayload[3] = {
+            0x02, // code 2 = locked out
+            static_cast<uint8_t>((retrySec >> 8) & 0xFF),
+            static_cast<uint8_t>(retrySec & 0xFF)
+        };
+        writeHandshake(sock, HS_AUTH_FAIL, failPayload, 3);
+    };
+
     if (mode == MODE_PAIR) {
+        // Reject immediately if currently in escalating PIN lockout window
+        uint16_t remSec = 0;
+        {
+            std::lock_guard<std::mutex> lk(stateMutex_);
+            uint64_t now = nowMs();
+            if (lockUntilMs_ > now) {
+                remSec = static_cast<uint16_t>((lockUntilMs_ - now + 999) / 1000);
+            }
+        }
+        if (remSec > 0) {
+            // Send dummy SERVER_AUTH then wait? Wait: client checks SERVER_AUTH before reading AUTH_FAIL.
+            // Sending HS_AUTH_FAIL directly in place of SERVER_AUTH is cleanly handled by CastSession!
+            sendLockFail(remSec);
+            cleanup(); return;
+        }
+
         std::string currentPin;
         { std::lock_guard<std::mutex> lk(stateMutex_); currentPin = pin_; }
         auto pairKey = Crypto::derivePairKey(sharedSecret, currentPin);
@@ -477,7 +530,12 @@ void NetworkServer::handleClient(SOCKET sock) {
 
         uint8_t caHdr[3], cProof[32];
         if (!recvExact(sock, caHdr, 3) || caHdr[0] != HS_CLIENT_AUTH || readBE16(caHdr + 1) != 32 ||
-            !recvExact(sock, cProof, 32)) { cleanup(); return; }
+            !recvExact(sock, cProof, 32)) {
+            uint16_t lockSec = recordPinFailureAndCheckLock();
+            if (lockSec > 0) sendLockFail(lockSec);
+            else { uint8_t fail = 1; writeHandshake(sock, HS_AUTH_FAIL, &fail, 1); }
+            cleanup(); return;
+        }
 
         std::vector<uint8_t> cMsg{ 'C' };
         cMsg.insert(cMsg.end(), ephC.begin(), ephC.end());
@@ -485,8 +543,9 @@ void NetworkServer::handleClient(SOCKET sock) {
         cMsg.insert(cMsg.end(), idPubC.begin(), idPubC.end());
         auto expectedC = Crypto::hmacSha256(pairKey.data(), 32, cMsg.data(), cMsg.size());
         if (!Crypto::constantTimeEq(expectedC.data(), cProof, 32)) {
-            uint8_t fail = 1;
-            writeHandshake(sock, HS_AUTH_FAIL, &fail, 1);
+            uint16_t lockSec = recordPinFailureAndCheckLock();
+            if (lockSec > 0) sendLockFail(lockSec);
+            else { uint8_t fail = 1; writeHandshake(sock, HS_AUTH_FAIL, &fail, 1); }
             cleanup(); return;
         }
         Crypto::savePairedClient(PairedClient{ clientFp, idPubC });
@@ -495,6 +554,9 @@ void NetworkServer::handleClient(SOCKET sock) {
         {
             std::lock_guard<std::mutex> lk(stateMutex_);
             pairedCount_ = static_cast<int>(all.size());
+            failedPinAttempts_ = 0;
+            lockTier_ = 0;
+            lockUntilMs_ = 0;
             pin_ = Crypto::randomPin6();
         }
         updatePairingUri();
@@ -597,7 +659,7 @@ void NetworkServer::handleClient(SOCKET sock) {
             int sr = static_cast<int>(jsonGetInt(json, "audioRate", 48000));
             int ch = static_cast<int>(jsonGetInt(json, "audioChannels", 2));
             int bufMs = static_cast<int>(jsonGetInt(json, "bufferMs", targetBufferMs_.load()));
-            if (bufMs >= 150 && bufMs <= 1000) {
+            if (bufMs >= 200 && bufMs <= 3000) {
                 targetBufferMs_.store(bufMs);
                 audio_.setTargetBufferMs(bufMs);
             }
@@ -716,16 +778,18 @@ void NetworkServer::pacerLoop() {
                 uint64_t oldest = 0, newest = 0;
                 if (video_.peekOldestPts(oldest) && video_.peekNewestPts(newest)) {
                     uint64_t vSpanMs = (newest > oldest) ? (newest - oldest) / 1000ULL : 0;
-                    bool audioReady = !audio_.isActive() || audio_.queuedMs() >= std::max(80, targetMs / 2);
-                    // Wait until jitter buffer reaches target depth (or fallback at 200ms video span for static screens)
-                    if (vSpanMs >= static_cast<uint64_t>(targetMs) || (vSpanMs >= 120 && audioReady && video_.queuedFrameCount() >= 4)) {
+                    int aMs = audio_.queuedMs();
+                    bool audioReady = !audio_.isActive() || aMs >= std::min(targetMs - 100, std::max(150, targetMs * 3 / 4));
+                    // Wait until FULL requested buffer fills (prevents instant underrun on slow Wi-Fi!)
+                    if ((vSpanMs >= static_cast<uint64_t>(targetMs) && audioReady) ||
+                        vSpanMs >= static_cast<uint64_t>(targetMs + 300)) {
                         anchorPtsUs_ = oldest;
                         anchorWallUs_ = wallNowUs;
                         anchorValid_ = true;
                         buffering_.store(false);
                         audio_.setPaused(false);
                         netLog("Pre-roll complete! vSpanMs=" + std::to_string(vSpanMs) +
-                               " aBufMs=" + std::to_string(audio_.queuedMs()) +
+                               " aBufMs=" + std::to_string(aMs) +
                                " targetMs=" + std::to_string(targetMs));
                     }
                 }
@@ -734,16 +798,24 @@ void NetworkServer::pacerLoop() {
             if (!needAnchor) {
                 targetPtsUs = anchorPtsUs_ + (wallNowUs - anchorWallUs_);
 
-                // Gentle drift / stall guard: if queue jumps wildly ahead (>1.5s behind live), re-anchor cleanly
+                // Auto-rebuffer on underrun: if audio starves OR video falls way behind live,
+                // pause cleanly like a streaming player and refill the full buffer instead of jittering!
                 uint64_t newest = 0;
                 if (video_.peekNewestPts(newest)) {
                     int64_t leadUs = static_cast<int64_t>(newest) - static_cast<int64_t>(targetPtsUs);
-                    if (leadUs > 1800000LL) {
+                    bool audioStarved = audio_.isActive() && audio_.queuedMs() == 0;
+                    if (audioStarved && leadUs < -250000LL) {
+                        anchorValid_ = false;
+                        buffering_.store(true);
+                        audio_.setPaused(true);
+                        netLog("Re-buffering after Wi-Fi underrun (targetMs=" + std::to_string(targetMs) + ")");
+                        needAnchor = true;
+                    } else if (leadUs > static_cast<int64_t>(targetMs + 1500) * 1000LL) {
                         anchorPtsUs_ = newest - static_cast<uint64_t>(targetMs) * 1000ULL;
                         anchorWallUs_ = wallNowUs;
                         targetPtsUs = anchorPtsUs_;
-                    } else if (leadUs < -1200000LL) {
-                        // Stream paused or phone screen went completely static — snap anchor gently
+                    } else if (leadUs < -1800000LL) {
+                        // Static screen idle — keep clock anchored softly without re-buffer spam
                         anchorPtsUs_ = newest;
                         anchorWallUs_ = wallNowUs;
                         targetPtsUs = anchorPtsUs_;

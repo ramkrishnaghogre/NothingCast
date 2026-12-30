@@ -178,7 +178,7 @@ void VideoDecoder::recyclePoolTexture(ID3D11Texture2D* tex) {
     if (!tex) return;
     D3D11_TEXTURE2D_DESC d{};
     tex->GetDesc(&d);
-    if (d.Width == poolW_ && d.Height == poolH_ && d.Format == poolFmt_ && texPool_.size() < 64) {
+    if (d.Width == poolW_ && d.Height == poolH_ && d.Format == poolFmt_ && texPool_.size() < 160) {
         texPool_.push_back(tex);
     } else {
         tex->Release();
@@ -400,8 +400,8 @@ int VideoDecoder::drainOutputs() {
 
                 if (privateTex) {
                     std::lock_guard<std::mutex> qlk(queueMutex_);
-                    // Cap queue to 60 frames (~1 sec @ 60fps) to bound VRAM usage
-                    while (frameQueue_.size() >= 60) {
+                    // Cap queue to 150 frames (~2.5 sec @ 60fps) for ultra-smooth 2000 ms buffer mode
+                    while (frameQueue_.size() >= 150) {
                         recyclePoolTexture(frameQueue_.front().tex);
                         frameQueue_.pop_front();
                     }

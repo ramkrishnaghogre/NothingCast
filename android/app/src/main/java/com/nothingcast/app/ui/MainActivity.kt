@@ -61,10 +61,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var trustStore: TrustStore
 
     private var pendingTarget: PendingTarget? = null
+    private var lastAttemptedTarget: PendingTarget? = null
     private val pairedListState = mutableStateOf<List<PairedLaptop>>(emptyList())
     private val settingsState = mutableStateOf(CastSettings())
     private val snackbarMessage = mutableStateOf<String?>(null)
     private val pinPromptTarget = mutableStateOf<PendingTarget?>(null)
+    private val pinPromptError = mutableStateOf<String?>(null)
+    private val pinLockoutUntilMs = mutableStateOf(0L)
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -78,6 +81,7 @@ class MainActivity : ComponentActivity() {
     ) { res ->
         val target = pendingTarget ?: return@registerForActivityResult
         pendingTarget = null
+        lastAttemptedTarget = target
         if (res.resultCode == Activity.RESULT_OK && res.data != null) {
             ProjectionService.start(
                 context = this,
@@ -113,15 +117,34 @@ class MainActivity : ComponentActivity() {
                 val settings by remember { settingsState }
                 val snack by remember { snackbarMessage }
                 val pinTarget by remember { pinPromptTarget }
+                val pinErr by remember { pinPromptError }
+                val pinLockUntil by remember { pinLockoutUntilMs }
 
                 LaunchedEffect(status) {
                     if (status is ProjectionStatus.Casting || status is ProjectionStatus.Idle) {
                         pairedListState.value = trustStore.getAll()
+                        pinPromptError.value = null
                     }
                     if (status is ProjectionStatus.Error) {
                         val err = status as ProjectionStatus.Error
-                        if (err.needsPairing && err.message.contains("pair", ignoreCase = true)) {
-                            snackbarMessage.value = err.message
+                        if (err.needsPairing) {
+                            val last = lastAttemptedTarget
+                            if (last != null) {
+                                // Clear stale trust entry so card switches to "Tap to pair with PIN"
+                                discovered.firstOrNull {
+                                    it.address == last.host && it.tcpPort == last.port
+                                }?.let { d ->
+                                    trustStore.findByFingerprintPrefix(d.fpPrefix)?.let {
+                                        trustStore.remove(it.fingerprint)
+                                    }
+                                }
+                                pairedListState.value = trustStore.getAll()
+                                pinPromptError.value = err.message
+                                pinPromptTarget.value = last.copy(pin = null)
+                                CastState.update(ProjectionStatus.Idle)
+                            } else {
+                                snackbarMessage.value = err.message
+                            }
                         }
                     }
                 }
@@ -172,10 +195,14 @@ class MainActivity : ComponentActivity() {
                         CastSettings.save(this, s)
                     },
                     pinTarget = pinTarget,
-                    onDismissPin = { pinPromptTarget.value = null },
-                    onSubmitPin = { t, pin ->
+                    pinError = pinErr,
+                    pinLockoutUntilMs = pinLockUntil,
+                    onDismissPin = {
                         pinPromptTarget.value = null
-                        beginProjection(t.host, t.port, t.name, t.hostId, pin)
+                        pinPromptError.value = null
+                    },
+                    onSubmitPin = { t, pin ->
+                        validatePinThenCast(t, pin)
                     }
                 )
             }
@@ -199,9 +226,23 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleDeepLink(intent: Intent?) {
+        if (intent?.action == ACTION_QUICK_CAST) {
+            val host = intent.getStringExtra(ProjectionService.EXTRA_HOST) ?: return
+            val port = intent.getIntExtra(ProjectionService.EXTRA_PORT, Protocol.DEFAULT_TCP_PORT)
+            val name = intent.getStringExtra(ProjectionService.EXTRA_NAME) ?: host
+            val hostId = intent.getStringExtra(ProjectionService.EXTRA_HOST_ID) ?: ""
+            beginProjection(host, port, name, hostId, null)
+            return
+        }
         val raw = intent?.dataString ?: return
         val uri = Protocol.parsePairingUri(raw) ?: return
-        beginProjection(uri.host, uri.tcpPort, uri.name, uri.hostId, uri.pin.ifBlank { null })
+        if (uri.pin.isNotBlank()) {
+            val t = PendingTarget(uri.host, uri.tcpPort, uri.name, uri.hostId, null)
+            pinPromptTarget.value = t
+            validatePinThenCast(t, uri.pin)
+        } else {
+            beginProjection(uri.host, uri.tcpPort, uri.name, uri.hostId, null)
+        }
     }
 
     private fun launchQrScanner() {
@@ -211,7 +252,13 @@ class MainActivity : ComponentActivity() {
                 val raw = barcode.rawValue ?: return@addOnSuccessListener
                 val uri = Protocol.parsePairingUri(raw)
                 if (uri != null) {
-                    beginProjection(uri.host, uri.tcpPort, uri.name, uri.hostId, uri.pin.ifBlank { null })
+                    if (uri.pin.isNotBlank()) {
+                        val t = PendingTarget(uri.host, uri.tcpPort, uri.name, uri.hostId, null)
+                        pinPromptTarget.value = t
+                        validatePinThenCast(t, uri.pin)
+                    } else {
+                        beginProjection(uri.host, uri.tcpPort, uri.name, uri.hostId, null)
+                    }
                 } else {
                     snackbarMessage.value = "Invalid NothingCast QR code"
                 }
@@ -219,6 +266,41 @@ class MainActivity : ComponentActivity() {
             .addOnFailureListener {
                 snackbarMessage.value = "Use the 6-digit PIN option if QR scanner is unavailable"
             }
+    }
+
+    private fun validatePinThenCast(target: PendingTarget, pin: String) {
+        if (System.currentTimeMillis() < pinLockoutUntilMs.value) return
+        pinPromptError.value = "Checking PIN…"
+        Thread({
+            val s = com.nothingcast.app.net.CastSession(
+                host = target.host,
+                tcpPort = target.port,
+                trustStore = trustStore,
+                onKeyframeRequested = {},
+                onRemoteStop = {}
+            )
+            val res = s.verifyAndPairOnly(target.name, target.hostId, pin)
+            runOnUiThread {
+                when (res) {
+                    is com.nothingcast.app.net.CastSession.ConnectResult.Ready -> {
+                        pairedListState.value = trustStore.getAll()
+                        pinPromptTarget.value = null
+                        pinPromptError.value = null
+                        pinLockoutUntilMs.value = 0L
+                        // Already paired & verified — now ask Android for "Start now" once!
+                        beginProjection(target.host, target.port, target.name, target.hostId, null)
+                    }
+                    is com.nothingcast.app.net.CastSession.ConnectResult.Failed -> {
+                        if (res.lockoutSec > 0) {
+                            pinLockoutUntilMs.value = System.currentTimeMillis() + res.lockoutSec * 1000L
+                            pinPromptError.value = "Too many wrong PINs"
+                        } else {
+                            pinPromptError.value = res.reason
+                        }
+                    }
+                }
+            }
+        }, "NC-VerifyPin").apply { isDaemon = true; start() }
     }
 
     private fun beginProjection(host: String, port: Int, name: String, hostId: String, pin: String?) {
@@ -252,6 +334,10 @@ class MainActivity : ComponentActivity() {
         }
         mediaProjectionLauncher.launch(intent)
     }
+
+    companion object {
+        const val ACTION_QUICK_CAST = "com.nothingcast.app.QUICK_CAST"
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -272,6 +358,8 @@ private fun NothingCastScreen(
     onStop: () -> Unit,
     onUpdateSettings: (CastSettings) -> Unit,
     pinTarget: PendingTarget?,
+    pinError: String?,
+    pinLockoutUntilMs: Long,
     onDismissPin: () -> Unit,
     onSubmitPin: (PendingTarget, String) -> Unit
 ) {
@@ -419,13 +507,16 @@ private fun NothingCastScreen(
                 }
             } else {
                 items(discovered, key = { it.hostId }) { host ->
-                    val isPaired = host.fpPrefix.isNotBlank() &&
-                        paired.any { it.fingerprint.startsWith(host.fpPrefix) }
+                    val matchedPaired = if (host.fpPrefix.isNotBlank()) {
+                        paired.firstOrNull { it.fingerprint.startsWith(host.fpPrefix) }
+                    } else null
+                    val isPaired = matchedPaired != null
                     DeviceCard(
                         name = host.name,
                         subtitle = "${host.address} • ${if (isPaired) "Paired • Tap to cast" else "Tap to pair with PIN"}",
                         isPaired = isPaired,
-                        onClick = { onConnectDiscovered(host) }
+                        onClick = { onConnectDiscovered(host) },
+                        onForget = if (matchedPaired != null) { { onForgetPaired(matchedPaired) } } else null
                     )
                 }
             }
@@ -475,6 +566,8 @@ private fun NothingCastScreen(
     if (pinTarget != null) {
         PinPairDialog(
             target = pinTarget,
+            errorText = pinError,
+            lockoutUntilMs = pinLockoutUntilMs,
             onDismiss = onDismissPin,
             onSubmit = { pin -> onSubmitPin(pinTarget, pin) }
         )
@@ -484,25 +577,73 @@ private fun NothingCastScreen(
 @Composable
 private fun PinPairDialog(
     target: PendingTarget,
+    errorText: String?,
+    lockoutUntilMs: Long,
     onDismiss: () -> Unit,
     onSubmit: (String) -> Unit
 ) {
     var pin by remember { mutableStateOf("") }
+    var remainingSec by remember { mutableStateOf(0) }
+
+    LaunchedEffect(lockoutUntilMs) {
+        while (true) {
+            val remMs = lockoutUntilMs - System.currentTimeMillis()
+            if (remMs > 0) {
+                remainingSec = ((remMs + 999L) / 1000L).toInt()
+                kotlinx.coroutines.delay(250L)
+            } else {
+                remainingSec = 0
+                break
+            }
+        }
+    }
+
+    LaunchedEffect(errorText, remainingSec) {
+        if ((!errorText.isNullOrBlank() && !errorText.startsWith("Checking")) || remainingSec > 0) {
+            pin = ""
+        }
+    }
+
+    val isLocked = remainingSec > 0
+    val isChecking = errorText?.startsWith("Checking") == true
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Rounded.VerifiedUser, null, tint = MaterialTheme.colorScheme.primary) },
-        title = { Text("Pair with ${target.name}") },
+        icon = {
+            Icon(
+                if (isLocked) Icons.Rounded.LockClock else Icons.Rounded.VerifiedUser,
+                null,
+                tint = if (isLocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+            )
+        },
+        title = { Text(if (isLocked) "Pairing locked" else "Pair with ${target.name}") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (isLocked) {
+                    Text(
+                        "Too many wrong PINs. Try again in ${remainingSec}s.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                } else if (!errorText.isNullOrBlank()) {
+                    Text(
+                        errorText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (isChecking) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    )
+                }
                 Text(
-                    "Enter the 6-digit pairing PIN shown on NothingCast Receiver to verify the E2E encryption keys.",
+                    if (isLocked) "A new PIN and QR code are now shown on your laptop."
+                    else "Enter the 6-digit pairing PIN shown on NothingCast Receiver to verify the E2E encryption keys.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
                     value = pin,
-                    onValueChange = { if (it.length <= 6) pin = it.filter(Char::isDigit) },
+                    onValueChange = { if (!isLocked && it.length <= 6) pin = it.filter(Char::isDigit) },
                     label = { Text("6-digit PIN") },
+                    enabled = !isLocked && !isChecking,
+                    isError = isLocked || (!errorText.isNullOrBlank() && !isChecking),
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     textStyle = LocalTextStyle.current.copy(
@@ -516,8 +657,10 @@ private fun PinPairDialog(
         confirmButton = {
             Button(
                 onClick = { onSubmit(pin) },
-                enabled = pin.length == 6
-            ) { Text("Pair & Cast") }
+                enabled = !isLocked && !isChecking && pin.length == 6
+            ) {
+                Text(if (isLocked) "Wait ${remainingSec}s" else "Pair & Cast")
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
@@ -713,7 +856,8 @@ private fun DeviceCard(
     name: String,
     subtitle: String,
     isPaired: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onForget: (() -> Unit)? = null
 ) {
     Surface(
         modifier = Modifier
@@ -725,7 +869,7 @@ private fun DeviceCard(
         tonalElevation = 1.dp
     ) {
         Row(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(start = 16.dp, top = 14.dp, bottom = 14.dp, end = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -755,6 +899,15 @@ private fun DeviceCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+            if (onForget != null) {
+                IconButton(onClick = onForget) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = "Forget laptop",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
             Icon(
                 imageVector = if (isPaired) Icons.Rounded.Cast else Icons.Rounded.LockOpen,
@@ -860,14 +1013,14 @@ private fun SettingsBottomSheet(
                 Slider(
                     value = draft.bitrateMbps.toFloat(),
                     onValueChange = { draft = draft.copy(bitrateMbps = it.toInt()) },
-                    valueRange = 4f..24f,
-                    steps = 19
+                    valueRange = 3f..20f,
+                    steps = 16
                 )
             }
 
             Text("Smoothness buffer (A/V sync)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(200 to "200 ms", 400 to "400 ms", 750 to "750 ms").forEach { (ms, label) ->
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(400 to "0.4s", 750 to "0.75s", 1500 to "1.5s", 2000 to "2s").forEach { (ms, label) ->
                     FilterChip(
                         selected = draft.bufferMs == ms,
                         onClick = { draft = draft.copy(bufferMs = ms) },

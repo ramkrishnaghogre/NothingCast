@@ -28,7 +28,11 @@ class CastSession(
 ) {
     sealed class ConnectResult {
         data class Ready(val laptop: PairedLaptop, val mediaPort: Int, val rttMs: Int) : ConnectResult()
-        data class Failed(val reason: String, val needsPairing: Boolean = false) : ConnectResult()
+        data class Failed(
+            val reason: String,
+            val needsPairing: Boolean = false,
+            val lockoutSec: Int = 0
+        ) : ConnectResult()
     }
 
     private val closed = AtomicBoolean(false)
@@ -120,7 +124,13 @@ class CastSession(
             // 4. Authenticate peer
             val serverAuth = Protocol.readHandshakeFrame(input)
             if (serverAuth.type == Protocol.HS_AUTH_FAIL) {
-                return ConnectResult.Failed("Authentication rejected by PC")
+                val p = serverAuth.payload
+                return if (p.size >= 3 && p[0] == 0x02.toByte()) {
+                    val sec = ((p[1].toInt() and 0xFF) shl 8) or (p[2].toInt() and 0xFF)
+                    ConnectResult.Failed("Too many wrong PINs — try again in ${sec}s", needsPairing = true, lockoutSec = sec)
+                } else {
+                    ConnectResult.Failed("Wrong PIN entered — check your laptop", needsPairing = true)
+                }
             }
             if (serverAuth.type != Protocol.HS_SERVER_AUTH) {
                 return ConnectResult.Failed("Unexpected auth frame")
@@ -132,7 +142,7 @@ class CastSession(
                 val expectedS = CryptoCore.hmacSha256(pairKey, sData)
                 if (!CryptoCore.constantTimeEquals(expectedS, serverAuth.payload)) {
                     Protocol.writeHandshakeFrame(output, Protocol.HS_AUTH_FAIL, byteArrayOf(1))
-                    return ConnectResult.Failed("Incorrect PIN code", needsPairing = true)
+                    return ConnectResult.Failed("Wrong PIN entered — check the PIN on your laptop", needsPairing = true)
                 }
                 val cData = "C".toByteArray() + ephC + ephS + identity.publicPoint
                 val clientAuth = CryptoCore.hmacSha256(pairKey, cData)
@@ -152,7 +162,8 @@ class CastSession(
             val done = Protocol.readHandshakeFrame(input)
             if (done.type != Protocol.HS_AUTH_OK) {
                 return ConnectResult.Failed(
-                    if (mode == Protocol.MODE_PAIR) "Wrong PIN code" else "PC refused resume — pair again",
+                    if (mode == Protocol.MODE_PAIR) "Incorrect PIN — check the PIN on your laptop"
+                    else "PC refused resume — pair again",
                     needsPairing = true
                 )
             }
@@ -363,6 +374,8 @@ class CastSession(
         }
     }
 
+    fun isClosed(): Boolean = closed.get()
+
     fun close() {
         if (closed.getAndSet(true)) return
         runCatching { mediaOut?.close() }
@@ -371,6 +384,97 @@ class CastSession(
         mediaOut = null
         mediaSocket = null
         tcpSocket = null
+    }
+
+    /**
+     * Validates a 6-digit pairing PIN and saves the trusted laptop key BEFORE
+     * triggering Android's "Start now" screen-capture prompt.
+     */
+    fun verifyAndPairOnly(expectedName: String, expectedHostId: String, pin: String): ConnectResult {
+        return try {
+            val identity = CryptoCore.loadOrCreateIdentity()
+            val socket = Socket()
+            socket.tcpNoDelay = true
+            socket.soTimeout = 6000
+            socket.connect(InetSocketAddress(host, tcpPort), 5000)
+            val input = DataInputStream(BufferedInputStream(socket.getInputStream()))
+            val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
+
+            val (ephKp, ephC) = CryptoCore.generateEphemeralEcdh()
+            val ch = ByteArray(1 + 1 + 65 + 65)
+            ch[0] = Protocol.VERSION
+            ch[1] = Protocol.MODE_PAIR
+            System.arraycopy(ephC, 0, ch, 2, 65)
+            System.arraycopy(identity.publicPoint, 0, ch, 67, 65)
+            Protocol.writeHandshakeFrame(output, Protocol.HS_CLIENT_HELLO, ch)
+
+            val shFrame = Protocol.readHandshakeFrame(input)
+            if (shFrame.type != Protocol.HS_SERVER_HELLO || shFrame.payload.size != 132) {
+                socket.close(); return ConnectResult.Failed("Invalid response from PC", needsPairing = true)
+            }
+            if (shFrame.payload[0] != Protocol.VERSION || shFrame.payload[1] != Protocol.STATUS_OK) {
+                socket.close(); return ConnectResult.Failed("PC busy or unavailable", needsPairing = true)
+            }
+            val ephS = shFrame.payload.copyOfRange(2, 67)
+            val idPubS = shFrame.payload.copyOfRange(67, 132)
+            val serverFp = CryptoCore.sha256Hex(idPubS)
+            val sharedSecret = CryptoCore.computeEcdhSecret(ephKp.private, ephS)
+
+            val serverAuth = Protocol.readHandshakeFrame(input)
+            if (serverAuth.type == Protocol.HS_AUTH_FAIL) {
+                val p = serverAuth.payload
+                socket.close()
+                return if (p.size >= 3 && p[0] == 0x02.toByte()) {
+                    val sec = ((p[1].toInt() and 0xFF) shl 8) or (p[2].toInt() and 0xFF)
+                    ConnectResult.Failed("Too many wrong PINs — try again in ${sec}s", needsPairing = true, lockoutSec = sec)
+                } else {
+                    ConnectResult.Failed("Wrong PIN entered — check your laptop", needsPairing = true)
+                }
+            }
+            if (serverAuth.type != Protocol.HS_SERVER_AUTH) {
+                socket.close(); return ConnectResult.Failed("Unexpected pairing response", needsPairing = true)
+            }
+
+            val pairKey = CryptoCore.derivePairKey(sharedSecret, pin)
+            val expectedS = CryptoCore.hmacSha256(pairKey, "S".toByteArray() + ephS + ephC + idPubS)
+            if (!CryptoCore.constantTimeEquals(expectedS, serverAuth.payload)) {
+                Protocol.writeHandshakeFrame(output, Protocol.HS_AUTH_FAIL, byteArrayOf(1))
+                // Read optional server lockout response so attempt #3 immediately starts the countdown!
+                val lockSec = runCatching {
+                    val reply = Protocol.readHandshakeFrame(input)
+                    if (reply.type == Protocol.HS_AUTH_FAIL && reply.payload.size >= 3 && reply.payload[0] == 0x02.toByte()) {
+                        ((reply.payload[1].toInt() and 0xFF) shl 8) or (reply.payload[2].toInt() and 0xFF)
+                    } else 0
+                }.getOrDefault(0)
+                socket.close()
+                return if (lockSec > 0) {
+                    ConnectResult.Failed("Too many wrong PINs — try again in ${lockSec}s", needsPairing = true, lockoutSec = lockSec)
+                } else {
+                    ConnectResult.Failed("Wrong PIN entered — check the PIN on your laptop", needsPairing = true)
+                }
+            }
+            val clientAuth = CryptoCore.hmacSha256(pairKey, "C".toByteArray() + ephC + ephS + identity.publicPoint)
+            Protocol.writeHandshakeFrame(output, Protocol.HS_CLIENT_AUTH, clientAuth)
+
+            val done = Protocol.readHandshakeFrame(input)
+            socket.close()
+            if (done.type != Protocol.HS_AUTH_OK) {
+                return ConnectResult.Failed("Wrong PIN entered — check the PIN on your laptop", needsPairing = true)
+            }
+            val savedLaptop = PairedLaptop(
+                fingerprint = serverFp,
+                name = expectedName,
+                hostId = expectedHostId,
+                lastHost = host,
+                lastPort = tcpPort,
+                pubKeyPointBase64 = Base64.encodeToString(idPubS, Base64.NO_WRAP),
+                pairedAtMs = System.currentTimeMillis()
+            )
+            trustStore.save(savedLaptop)
+            ConnectResult.Ready(savedLaptop, Protocol.DEFAULT_UDP_PORT, 0)
+        } catch (e: Exception) {
+            ConnectResult.Failed(e.message ?: "Unable to reach laptop", needsPairing = true)
+        }
     }
 
     companion object {

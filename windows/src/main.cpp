@@ -315,7 +315,12 @@ private:
 
         // Laptop name + IP (clean, no noisy tech jargon)
         std::wstring infoLine = toWide(st.computerName + "  •  " + st.localIp);
-        drawText(infoLine, fmtHeading_, D2D1::RectF(lx, card.top + 266, rx, card.top + 296), 0xE8EAED);
+        drawText(infoLine, fmtHeading_, D2D1::RectF(lx, card.top + 260, rx, card.top + 288), 0xE8EAED);
+
+        if (st.lockRemainingSec > 0) {
+            drawText(L"Too many wrong PINs — retry in " + std::to_wstring(st.lockRemainingSec) + L"s",
+                     fmtLabel_, D2D1::RectF(lx, card.top + 292, rx, card.top + 314), 0xFBBC04);
+        }
 
         // Subtle footer shortcuts
         drawText(L"R New PIN   •   B Buffer (" + std::to_wstring(st.targetBufferMs) + L" ms)   •   M Mute   •   F11 Fullscreen",

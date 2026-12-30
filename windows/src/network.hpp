@@ -37,6 +37,7 @@ struct ReceiverStats {
     std::string audioCodec;
     std::string hwStatus;
     int pairedCount = 0;
+    int lockRemainingSec = 0;
 };
 
 class NetworkServer {
@@ -104,6 +105,9 @@ private:
     std::string audioCodec_ = "off";
     bool audioActive_ = false;
     int pairedCount_ = 0;
+    int failedPinAttempts_ = 0;
+    int lockTier_ = 0;          // 1 -> 10s, 2 -> 30s, 3 -> 90s, 4 -> 270s...
+    uint64_t lockUntilMs_ = 0;  // monotonic steady clock ms
 
     std::mutex ctrlSendMutex_;
     AesGcmCipher ctrlEnc_;
@@ -116,7 +120,7 @@ private:
     uint64_t anchorPtsUs_ = 0;
     uint64_t anchorWallUs_ = 0;
     std::atomic<bool> buffering_{ true };
-    std::atomic<int>  targetBufferMs_{ 400 };
+    std::atomic<int>  targetBufferMs_{ 750 };
     std::atomic<int>  syncDeltaMs_{ 0 };
 
     // Live metrics

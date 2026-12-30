@@ -43,11 +43,11 @@ private:
     std::atomic<bool> running_{ false };
     std::atomic<bool> paused_{ true }; // stay paused during pre-roll so A/V start locked!
     std::atomic<bool> muted_{ false };
-    std::atomic<int>  targetBufferMs_{ 400 };
+    std::atomic<int>  targetBufferMs_{ 750 };
     std::thread thread_;
 
-    // 2.0-second stereo float32 ring buffer (48kHz * 2s = 96000 frames)
-    static constexpr size_t kRingFrames = 96000;
+    // 4.0-second stereo float32 ring buffer (48kHz * 4s = 192000 frames)
+    static constexpr size_t kRingFrames = 192000;
     std::vector<float> ring_;
     std::atomic<size_t> readIdx_{ 0 };
     std::atomic<size_t> writeIdx_{ 0 };

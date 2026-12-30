@@ -6,8 +6,10 @@ import android.app.Activity
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
@@ -87,6 +89,27 @@ class ProjectionService : Service() {
     @Volatile private var targetFingerprintShort = ""
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var unlockReceiverRegistered = false
+    @Volatile private var lastHostId = ""
+    @Volatile private var lastPort = Protocol.DEFAULT_TCP_PORT
+
+    private val unlockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_USER_PRESENT && running.get()) {
+                Log.i(TAG, "Phone unlocked — refreshing stream / requesting keyframe")
+                val s = session
+                if (s == null || s.isClosed()) {
+                    // Attempt seamless socket reconnect using the still-valid MediaProjection token
+                    reconnectSessionOnUnlock()
+                } else {
+                    requestKeyframe()
+                    Thread({ runCatching { s.sendPing() } }, "NC-UnlockPing").apply {
+                        isDaemon = true; start()
+                    }
+                }
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -121,9 +144,13 @@ class ProjectionService : Service() {
 
         targetName = name
         targetHost = host
+        lastHostId = hostId
+        lastPort = tcpPort
         CastState.update(ProjectionStatus.Connecting(name))
+        registerUnlockReceiver()
 
         // Android 14-17 strictly requires startForeground(MEDIA_PROJECTION) BEFORE getMediaProjection()
+        getSystemService(android.app.NotificationManager::class.java).cancel(QUICK_START_NOTIF_ID)
         startForeground(
             NOTIFICATION_ID,
             buildNotification("Connecting to $name…"),
@@ -284,8 +311,8 @@ class ProjectionService : Service() {
             setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps * 1000)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            // High-quality mode: H.264 High Profile (CABAC + 8x8 transform) + VBR for crisp YouTube/media
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+            // High-quality H.264 High Profile (CABAC + 8x8 transform) with CBR so peaks never saturate 2.4 GHz Wi-Fi
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
             setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
@@ -385,7 +412,7 @@ class ProjectionService : Service() {
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps * 1000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
                 setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
@@ -668,7 +695,100 @@ class ProjectionService : Service() {
         }
     }
 
+    private fun registerUnlockReceiver() {
+        if (unlockReceiverRegistered) return
+        val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(unlockReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(unlockReceiver, filter)
+        }
+        unlockReceiverRegistered = true
+    }
+
+    private fun unregisterUnlockReceiver() {
+        if (!unlockReceiverRegistered) return
+        runCatching { unregisterReceiver(unlockReceiver) }
+        unlockReceiverRegistered = false
+    }
+
+    private fun reconnectSessionOnUnlock() {
+        val proj = mediaProjection ?: return
+        val host = targetHost
+        val name = targetName
+        val port = lastPort
+        val hostId = lastHostId
+        if (host.isBlank()) return
+
+        updateNotification("Reconnecting to $name…")
+        Thread({
+            val s = CastSession(
+                host = host,
+                tcpPort = port,
+                trustStore = TrustStore(this),
+                onKeyframeRequested = { requestKeyframe() },
+                onRemoteStop = { mainHandler.post { stopProjection(null) } }
+            )
+            val res = s.connectAndAuthenticate(name, hostId, null)
+            if (res is CastSession.ConnectResult.Ready && running.get() && mediaProjection === proj) {
+                session = s
+                val settings = CastSettings.load(this)
+                s.sendStartStream(
+                    width = streamWidth,
+                    height = streamHeight,
+                    fps = streamFps,
+                    videoCodec = "h264",
+                    audioCodec = if (audioActive) activeAudioCodec else "off",
+                    audioRate = SAMPLE_RATE,
+                    audioChannels = CHANNELS,
+                    bitrateKbps = settings.bitrateMbps * 1000,
+                    bufferMs = settings.bufferMs
+                )
+                requestKeyframe()
+                updateNotification("Casting securely to $name • ${streamWidth}×${streamHeight}")
+            } else {
+                s.close()
+                mainHandler.post { stopProjection(null) }
+            }
+        }, "NC-UnlockReconnect").apply { isDaemon = true; start() }
+    }
+
+    private fun postQuickStartNotification(name: String, host: String, port: Int, hostId: String) {
+        if (host.isBlank()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) return
+
+        val quickIntent = Intent(this, MainActivity::class.java).apply {
+            action = MainActivity.ACTION_QUICK_CAST
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_HOST, host)
+            putExtra(EXTRA_PORT, port)
+            putExtra(EXTRA_NAME, name)
+            putExtra(EXTRA_HOST_ID, hostId)
+        }
+        val pi = PendingIntent.getActivity(
+            this, 2, quickIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif = NotificationCompat.Builder(this, NothingCastApp.CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentTitle("NothingCast")
+            .setContentText("Tap Start to project to $name")
+            .setAutoCancel(true)
+            .setSilent(true)
+            .setContentIntent(pi)
+            .addAction(0, "Start", pi)
+            .build()
+        getSystemService(android.app.NotificationManager::class.java).notify(QUICK_START_NOTIF_ID, notif)
+    }
+
     private fun stopProjection(errorMessage: String?) {
+        val lastN = targetName
+        val lastH = targetHost
+        val lastP = lastPort
+        val lastId = lastHostId
         val oldSession = session
         session = null
         if (oldSession != null) {
@@ -680,6 +800,7 @@ class ProjectionService : Service() {
         stopInternal()
         if (errorMessage == null || errorMessage == "Stopped") {
             CastState.update(ProjectionStatus.Idle)
+            postQuickStartNotification(lastN, lastH, lastP, lastId)
         } else {
             CastState.update(ProjectionStatus.Error(errorMessage))
         }
@@ -688,6 +809,7 @@ class ProjectionService : Service() {
 
     private fun stopInternal() {
         running.set(false)
+        unregisterUnlockReceiver()
         runCatching { statsThread?.interrupt() }
         statsThread = null
 
@@ -763,6 +885,7 @@ class ProjectionService : Service() {
     companion object {
         private const val TAG = "NothingCastService"
         private const val NOTIFICATION_ID = 1001
+        private const val QUICK_START_NOTIF_ID = 1002
         private const val SAMPLE_RATE = 48_000
         private const val CHANNELS = 2
 

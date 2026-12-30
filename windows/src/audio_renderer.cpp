@@ -71,8 +71,8 @@ void AudioRenderer::pushPcm16(const int16_t* samples, size_t frameCount) {
     size_t r = readIdx_.load(std::memory_order_acquire);
     size_t avail = (w >= r) ? (w - r) : (kRingFrames - r + w);
     // Allow generous buffering up to targetBuffer + 450 ms before trimming
-    // Keep audio queue tightly matched to targetBufferMs so audio & video never drift apart
-    size_t maxFrames = static_cast<size_t>((targetBufferMs_.load() + 90) * (targetSampleRate_ / 1000));
+    // Keep audio queue tightly matched to targetBufferMs (+250 ms cushion for 1.5-2s buffers)
+    size_t maxFrames = static_cast<size_t>((targetBufferMs_.load() + 250) * (targetSampleRate_ / 1000));
     if (avail > maxFrames) {
         size_t keep = static_cast<size_t>(targetBufferMs_.load() * (targetSampleRate_ / 1000));
         r = (w + kRingFrames - keep) % kRingFrames;
@@ -92,8 +92,8 @@ void AudioRenderer::pushPcmFloat(const float* samples, size_t frameCount) {
     size_t w = writeIdx_.load(std::memory_order_relaxed);
     size_t r = readIdx_.load(std::memory_order_acquire);
     size_t avail = (w >= r) ? (w - r) : (kRingFrames - r + w);
-    // Keep audio queue tightly matched to targetBufferMs so audio & video never drift apart
-    size_t maxFrames = static_cast<size_t>((targetBufferMs_.load() + 90) * (targetSampleRate_ / 1000));
+    // Keep audio queue tightly matched to targetBufferMs (+250 ms cushion for 1.5-2s buffers)
+    size_t maxFrames = static_cast<size_t>((targetBufferMs_.load() + 250) * (targetSampleRate_ / 1000));
     if (avail > maxFrames) {
         size_t keep = static_cast<size_t>(targetBufferMs_.load() * (targetSampleRate_ / 1000));
         r = (w + kRingFrames - keep) % kRingFrames;

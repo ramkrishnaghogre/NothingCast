@@ -19,8 +19,8 @@ enum class AudioCodecOption(val id: String, val label: String) {
 data class CastSettings(
     val resolution: ResolutionPreset = ResolutionPreset.FHD,
     val fps: Int = 60,
-    val bitrateMbps: Int = 12,
-    val bufferMs: Int = 400,
+    val bitrateMbps: Int = 8,
+    val bufferMs: Int = 1500,
     val includeAudio: Boolean = true,
     val audioCodec: AudioCodecOption = AudioCodecOption.PCM
 ) {
@@ -33,8 +33,8 @@ data class CastSettings(
             return CastSettings(
                 resolution = runCatching { ResolutionPreset.valueOf(resName) }.getOrDefault(ResolutionPreset.FHD),
                 fps = p.getInt("fps", 60),
-                bitrateMbps = p.getInt("bitrateMbps", 12).coerceIn(4, 24),
-                bufferMs = p.getInt("bufferMs", 400).coerceIn(150, 1000),
+                bitrateMbps = p.getInt("bitrateMbps", 8).coerceIn(3, 20),
+                bufferMs = p.getInt("bufferMs", 1500).coerceIn(400, 2500),
                 includeAudio = p.getBoolean("includeAudio", true),
                 audioCodec = runCatching { AudioCodecOption.valueOf(audioName) }.getOrDefault(AudioCodecOption.PCM)
             )
