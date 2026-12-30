@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NothingCast</string>
+    <string name="channel_name">Screen Projection</string>
+    <string name="channel_description">Shows when your screen and audio are securely projecting to your laptop.</string>
+</resources>
