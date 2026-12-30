@@ -196,6 +196,13 @@ void VideoDecoder::clearQueue() {
 void VideoDecoder::reset() {
     clearQueue();
     {
+        std::lock_guard<std::mutex> qlk(queueMutex_);
+        while (texPool_.size() > 16) {
+            texPool_.back()->Release();
+            texPool_.pop_back();
+        }
+    }
+    {
         std::lock_guard<std::mutex> dlk(displayMutex_);
         if (displayTex_) { displayTex_->Release(); displayTex_ = nullptr; }
         hasDisplayFrame_.store(false);

@@ -9,6 +9,7 @@ android/.idea/
 *.iml
 
 # Binaries & packages
+final/
 *.exe
 *.obj
 *.pdb
